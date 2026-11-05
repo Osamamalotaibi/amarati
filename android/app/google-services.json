@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "625029822429",
+    "project_id": "amarati-c2d12",
+    "storage_bucket": "amarati-c2d12.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:625029822429:android:533c94f5e117c01a606834",
+        "android_client_info": {
+          "package_name": "amarati.and"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA0dEJPDjSAkECfn3EQp0-l1RvWO4Ta0z8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:625029822429:android:9e2f4b60d7211d66606834",
+        "android_client_info": {
+          "package_name": "com.example.amarati"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA0dEJPDjSAkECfn3EQp0-l1RvWO4Ta0z8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
