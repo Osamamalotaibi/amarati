@@ -1,10 +1,13 @@
-import 'package:flutter/material.dart';
-import 'package:amarati/features/auth/presentation/screens/login_screen.dart';
+import 'dart:async';
 
-/// واجهة المشروع المشتركة بين المكتب الهندسي والمالك.
-/// - [OfficeOverview] للمكتب الهندسي، و[ProjectShell] مع `role: AmRole.owner` للمالك.
-/// - الحالة (الاعتمادات، التحديثات، الملاحظات...) مخزّنة في كائن واحد مشترك،
-///   فأي قرار يسجّله المكتب يظهر عند المالك والعكس، ما دام التطبيق شغّالاً.
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+
+/// واجهة المشروع المشتركة بين المكتب الهندسي والمالك والمقاول.
+/// - البيانات من Firebase: وثيقة المشروع `projects/{id}` ومجموعاتها الفرعية
+///   (stages, updates, issues, log, notifs) وتُحدَّث لحظياً على كل الأجهزة.
+/// - دور المستخدم في المشروع يُقرأ من `projects/{id}.roles`، والصلاحيات تُفرض في قواعد Firestore أيضاً.
 /// الخطان: NotoKufiArabic للعناوين وIBMPlexSansArabic للنص (بدونهما يعمل بخط النظام).
 const _body = 'IBMPlexSansArabic';
 const _disp = 'NotoKufiArabic';
@@ -17,11 +20,6 @@ extension AmRoleX on AmRole {
         AmRole.owner => 'المالك',
         AmRole.contractor => 'المقاول',
       };
-  String get who => switch (this) {
-        AmRole.office => 'مكتب الرؤية الهندسي',
-        AmRole.owner => 'أسامة العتيبي',
-        AmRole.contractor => 'مؤسسة البناء المتقدم',
-      };
   String get opsTab => switch (this) {
         AmRole.office => 'العمليات',
         AmRole.owner => 'اعتماد المرحلة',
@@ -29,30 +27,27 @@ extension AmRoleX on AmRole {
       };
 }
 
+AmRole? amRoleFrom(Object? name) {
+  for (final r in AmRole.values) {
+    if (r.name == name) return r;
+  }
+  return null;
+}
+
 String _ar(Object v) => v
     .toString()
     .replaceAllMapped(RegExp(r'\d'), (m) => '٠١٢٣٤٥٦٧٨٩'[int.parse(m[0]!)]);
 
-class _Stage {
-  final String name;
-  final String period;
-  final int weight;
-  final String desc;
-  const _Stage(this.name, this.period, this.weight, this.desc);
+/// التاريخ والوقت الحاليان بصيغة عربية للعرض في السجلات.
+String _now() {
+  final d = DateTime.now();
+  const m = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+  final h = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  final mm = d.minute.toString().padLeft(2, '0');
+  return _ar('${d.day} ${m[d.month - 1]} ${d.year}، $h:$mm ${d.hour < 12 ? 'ص' : 'م'}');
 }
 
-const _stages = <_Stage>[
-  _Stage('أعمال الحفر والموقع', '1–12 سبتمبر 2026', 10, 'تسوية الموقع والحفر حتى منسوب التأسيس.'),
-  _Stage('الأساسات والقواعد', '13–27 سبتمبر 2026', 13, 'صب القواعد المنفصلة والميدة وفق المخطط الإنشائي.'),
-  _Stage('أعمدة الدور الأرضي', '28 سبتمبر – 17 أكتوبر 2026', 18, 'تسليح وصب أعمدة الدور الأرضي.'),
-  _Stage('سقف الدور الأرضي', '18–25 أكتوبر 2026', 15, 'أعمال الشدة والتسليح والصب، وفق المخطط الإنشائي المعتمد.'),
-  _Stage('أعمدة الدور الأول', '26 أكتوبر – 8 نوفمبر 2026', 14, 'تسليح وصب أعمدة الدور الأول.'),
-  _Stage('سقف الدور الأول', '9–23 نوفمبر 2026', 12, 'شدة وتسليح وصب سقف الدور الأول.'),
-  _Stage('البناء والعزل', '24 نوفمبر – 28 ديسمبر 2026', 10, 'أعمال البلوك والعزل المائي والحراري.'),
-  _Stage('التشطيبات النهائية', '29 ديسمبر 2026 – 15 فبراير 2027', 8, 'اللياسة والدهانات والأرضيات والتركيبات.'),
-];
-
-// ================================================================ النماذج والحالة المشتركة
+// ================================================================ النماذج
 
 enum _Tech { pending, approved, rejected }
 
@@ -62,35 +57,100 @@ enum _UStatus { review, accepted, returned }
 
 enum _IStatus { open, review, closed }
 
+enum _PStatus { inProgress, stopped, completed }
+
+T _en<T extends Enum>(List<T> values, Object? name, T fallback) {
+  for (final v in values) {
+    if (v.name == name) return v;
+  }
+  return fallback;
+}
+
+int _int(Object? v, [int d = 0]) => v is num ? v.toInt() : d;
+String _str(Object? v) => v == null ? '' : '$v';
+
+List<Map<String, dynamic>> _ml(Object? v) =>
+    [for (final e in (v as List? ?? const [])) Map<String, dynamic>.from(e as Map)];
+
+DateTime _ts(Object? v) => v is Timestamp ? v.toDate() : DateTime.now();
+
+class _Stage {
+  final String id;
+  final int order;
+  String name;
+  String period;
+  int weight;
+  String desc;
+  _Tech tech;
+  _Owner owner;
+  bool requested;
+  _Stage(this.id, this.order, this.name, this.period, this.weight, this.desc, this.tech, this.owner, this.requested);
+  factory _Stage.fromMap(String id, Map<String, dynamic> m) => _Stage(
+        id,
+        _int(m['order']),
+        _str(m['name']),
+        _str(m['period']),
+        _int(m['weight'], 1),
+        _str(m['desc']),
+        _en(_Tech.values, m['tech'], _Tech.pending),
+        _en(_Owner.values, m['owner'], _Owner.notSent),
+        m['requested'] == true,
+      );
+}
+
 class _Entry {
   final String by;
   final String what;
   final String note;
   final String time;
   const _Entry(this.by, this.what, this.note, this.time);
+  Map<String, dynamic> toMap() => {'by': by, 'what': what, 'note': note, 'time': time};
+  factory _Entry.fromMap(Map<String, dynamic> m) =>
+      _Entry(_str(m['by']), _str(m['what']), _str(m['note']), _str(m['time']));
 }
 
 class _Upd {
-  final int id;
+  final String id;
   final String title;
   final int pct;
   final String notes;
   final String time;
   final int photos;
-  _UStatus status;
-  String decision = '';
-  String decisionBy = '';
-  _Upd(this.id, this.title, this.pct, this.notes, this.time, this.photos, this.status);
+  final _UStatus status;
+  final String decision;
+  final String decisionBy;
+  const _Upd(this.id, this.title, this.pct, this.notes, this.time, this.photos, this.status, this.decision, this.decisionBy);
+  factory _Upd.fromMap(String id, Map<String, dynamic> m) => _Upd(
+        id,
+        _str(m['title']),
+        _int(m['pct']),
+        _str(m['notes']),
+        _str(m['time']),
+        _int(m['photos']),
+        _en(_UStatus.values, m['status'], _UStatus.review),
+        _str(m['decision']),
+        _str(m['decisionBy']),
+      );
 }
 
 class _Iss {
-  final int id;
+  final String id;
+  int no;
   final String text;
   final String from;
   final String time;
-  _IStatus status;
+  final _IStatus status;
   final List<_Entry> log;
-  _Iss(this.id, this.text, this.from, this.time, this.status, [List<_Entry>? log]) : log = log ?? [];
+  _Iss(this.id, this.no, this.text, this.from, this.time, this.status, this.log);
+  factory _Iss.fromMap(String id, Map<String, dynamic> m) => _Iss(
+        id,
+        0,
+        _str(m['text']),
+        _str(m['from']),
+        _str(m['time']),
+        _en(_IStatus.values, m['status'], _IStatus.open),
+        [for (final e in _ml(m['log'])) _Entry.fromMap(e)],
+      );
 }
 
 class _DocI {
@@ -103,11 +163,19 @@ class _DocI {
 }
 
 class _Notif {
+  final String id;
   final String text;
   final String time;
-  final Set<AmRole> to;
-  final Set<AmRole> seen = {};
-  _Notif(this.text, this.time, this.to);
+  final DateTime at;
+  final List<String> seenBy;
+  const _Notif(this.id, this.text, this.time, this.at, this.seenBy);
+  factory _Notif.fromMap(String id, Map<String, dynamic> m) => _Notif(
+        id,
+        _str(m['text']),
+        _str(m['time']),
+        _ts(m['createdAt']),
+        [for (final u in (m['seenBy'] as List? ?? const [])) '$u'],
+      );
 }
 
 class _Task {
@@ -116,92 +184,196 @@ class _Task {
   const _Task(this.text, this.tab);
 }
 
-/// حالة العرض التجريبي، مشتركة بين كل الشاشات. عند ربط Firebase تُستبدل بقراءة وكتابة Firestore.
-class _DemoStore extends ChangeNotifier {
-  _DemoStore() {
-    _seed();
-  }
+// ================================================================ مخزن المشروع (Firestore)
 
-  int cur = 2;
-  int pct = 85;
-  _Tech tech = _Tech.pending;
-  _Owner owner = _Owner.notSent;
-  String? desc;
-  int _nid = 10;
-  List<_Entry> log = [];
+/// يستمع لوثيقة المشروع ومجموعاته الفرعية ويكتب القرارات والتحديثات.
+/// كل كاتب يتحقق من الصلاحية هنا (لرسالة واضحة للمستخدم)، وقواعد Firestore تفرضها على الخادم.
+class _ProjectStore extends ChangeNotifier {
+  _ProjectStore(this.pid) : _uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+
+  final String pid;
+  final String _uid;
+
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
+  DocumentReference<Map<String, dynamic>> get _p => _db.collection('projects').doc(pid);
+
+  bool loading = true;
+  String? fatal;
+  String? syncError;
+  bool _gotProject = false;
+  bool _gotStages = false;
+  bool _notifsStarted = false;
+  final List<StreamSubscription<dynamic>> _subs = [];
+
+  String name = '';
+  String location = '';
+  _PStatus status = _PStatus.inProgress;
+  String curId = '';
+  int pct = 0;
+  AmRole? _myRole;
+  List<_Stage> stages = [];
   List<_Upd> updates = [];
   List<_Iss> issues = [];
-  List<_DocI> docs = [];
+  List<_Entry> log = [];
   List<_Notif> notifs = [];
 
-  void _seed() {
-    cur = 2;
-    pct = 85;
-    tech = _Tech.pending;
-    owner = _Owner.notSent;
-    desc = null;
-    _nid = 10;
-    log = [];
-    updates = [
-      _Upd(1, 'أعمدة الدور الأرضي', 85,
-          'ظهر ميلان بسيط في أحد الأعمدة ويحتاج إلى تعديل قبل متابعة الصب. تم تثبيت الشدة وتصحيح الشاقول للأعمدة الباقية.',
-          '١٥ أكتوبر ٢٠٢٦، ٨:٤٥ ص • المقاول', 2, _UStatus.review),
-    ];
-    issues = [
-      _Iss(1, 'لوحظ ميلان بسيط في أحد الأعمدة ويحتاج إلى تعديل قبل متابعة الصب.', 'المكتب الهندسي',
-          '١٦ أكتوبر ٢٠٢٦، ٩:٢٠ ص', _IStatus.open),
-    ];
-    docs = [
-      const _DocI('مخطط التسليح – سقف الدور الأرضي.pdf', 'مخطط', '2.4 MB', 'المكتب الهندسي', '١٥ أكتوبر ٢٠٢٦'),
-      const _DocI('قائمة الفحص قبل الصب.pdf', 'فحص', '310 KB', 'المكتب الهندسي', '١٥ أكتوبر ٢٠٢٦'),
-      const _DocI('فاتورة حديد التسليح.pdf', 'فاتورة', '640 KB', 'المقاول', '١٢ أكتوبر ٢٠٢٦'),
-      const _DocI('رخصة البناء.pdf', 'ترخيص', '1.1 MB', 'المالك', '٢ سبتمبر ٢٠٢٦'),
-    ];
-    notifs = [
-      _Notif('وصل طلب الاعتماد الفني لمرحلة سقف الدور الأرضي', '١٥ أكتوبر ٢٠٢٦، ٩:٢٠ ص', {AmRole.office}),
-      _Notif('أرسل المقاول تحديثاً جديداً: أعمدة الدور الأرضي', '١٥ أكتوبر ٢٠٢٦، ٨:٤٥ ص', {AmRole.owner, AmRole.office}),
-      _Notif('أضاف المكتب الهندسي ملاحظة على أعمدة الدور الأرضي', '١٦ أكتوبر ٢٠٢٦، ٩:٢٠ ص', {AmRole.owner, AmRole.contractor}),
-    ];
+  /// المستندات محلية حالياً، وتُربط بـ Storage لاحقاً.
+  final List<_DocI> docs = const [
+    _DocI('مخطط التسليح – سقف الدور الأرضي.pdf', 'مخطط', '2.4 MB', 'المكتب الهندسي', '١٥ أكتوبر ٢٠٢٦'),
+    _DocI('قائمة الفحص قبل الصب.pdf', 'فحص', '310 KB', 'المكتب الهندسي', '١٥ أكتوبر ٢٠٢٦'),
+    _DocI('فاتورة حديد التسليح.pdf', 'فاتورة', '640 KB', 'المقاول', '١٢ أكتوبر ٢٠٢٦'),
+    _DocI('رخصة البناء.pdf', 'ترخيص', '1.1 MB', 'المالك', '٢ سبتمبر ٢٠٢٦'),
+  ];
+
+  AmRole get myRole => _myRole ?? AmRole.owner;
+
+  // ---------- الاستماع ----------
+  void start() {
+    if (_subs.isNotEmpty) return;
+    _subs.add(_p.snapshots().listen((s) {
+      if (!s.exists) {
+        _die('المشروع غير موجود أو لا تملك صلاحية الوصول إليه.');
+        return;
+      }
+      final m = s.data()!;
+      name = _str(m['name']);
+      location = _str(m['location']);
+      status = _en(_PStatus.values, m['status'], _PStatus.inProgress);
+      curId = _str(m['curStage']);
+      pct = _int(m['pct']);
+      final roles = Map<String, dynamic>.from(m['roles'] as Map? ?? {});
+      _myRole = amRoleFrom(roles[_uid]);
+      if (_myRole == null) {
+        _die('لست عضواً في هذا المشروع.');
+        return;
+      }
+      _gotProject = true;
+      if (!_notifsStarted) {
+        _notifsStarted = true;
+        _subs.add(_p.collection('notifs').where('toRoles', arrayContains: _myRole!.name).snapshots().listen((q) {
+          notifs = [for (final d in q.docs) _Notif.fromMap(d.id, d.data())]..sort((a, b) => b.at.compareTo(a.at));
+          notifyListeners();
+        }, onError: _fail));
+      }
+      _ready();
+    }, onError: _fail));
+    _subs.add(_p.collection('stages').orderBy('order').snapshots().listen((q) {
+      stages = [for (final d in q.docs) _Stage.fromMap(d.id, d.data())];
+      _gotStages = true;
+      _ready();
+    }, onError: _fail));
+    _subs.add(_p.collection('updates').orderBy('createdAt', descending: true).snapshots().listen((q) {
+      updates = [for (final d in q.docs) _Upd.fromMap(d.id, d.data())];
+      notifyListeners();
+    }, onError: _fail));
+    _subs.add(_p.collection('issues').orderBy('createdAt').snapshots().listen((q) {
+      final list = [for (final d in q.docs) _Iss.fromMap(d.id, d.data())];
+      for (var i = 0; i < list.length; i++) {
+        list[i].no = i + 1;
+      }
+      issues = list.reversed.toList();
+      notifyListeners();
+    }, onError: _fail));
+    _subs.add(_p.collection('log').orderBy('createdAt').snapshots().listen((q) {
+      log = [for (final d in q.docs) _Entry.fromMap(d.data())];
+      notifyListeners();
+    }, onError: _fail));
   }
 
-  void reset() {
-    _seed();
+  void _ready() {
+    if (_gotProject && _gotStages && loading) {
+      loading = false;
+    }
+    if (_gotProject && _gotStages) {
+      syncError = null;
+      notifyListeners();
+    }
+  }
+
+  void _die(String msg) {
+    fatal = msg;
+    loading = false;
     notifyListeners();
+  }
+
+  void _fail(Object e) {
+    final denied = e is FirebaseException && e.code == 'permission-denied';
+    if (loading) {
+      _die(denied ? 'قواعد Firestore تمنع الوصول لهذا المشروع.' : 'تعذّر تحميل المشروع (${e is FirebaseException ? e.code : e}).');
+    } else {
+      syncError = denied ? 'قواعد Firestore تمنع جزءاً من البيانات.' : 'انقطع الاتصال بـ Firebase.';
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    super.dispose();
   }
 
   // ---------- مشتقات ----------
-  _Stage? get next => cur + 1 < _stages.length ? _stages[cur + 1] : null;
+  int get cur {
+    final i = stages.indexWhere((s) => s.id == curId);
+    return i < 0 ? 0 : i;
+  }
+
+  _Stage? get curStage => stages.isEmpty ? null : stages[cur];
+  _Stage? get next => cur + 1 < stages.length ? stages[cur + 1] : null;
+  _Tech get tech => next?.tech ?? _Tech.pending;
+  _Owner get owner => next?.owner ?? _Owner.notSent;
+  bool get requested => next?.requested ?? false;
+  String? get desc => next?.desc;
   bool get both => tech == _Tech.approved && owner == _Owner.approved;
   int get approvedCount => (tech == _Tech.approved ? 1 : 0) + (owner == _Owner.approved ? 1 : 0);
+  bool get active => status == _PStatus.inProgress;
 
   int get overall {
-    double t = 0;
-    for (var i = 0; i < cur; i++) {
-      t += _stages[i].weight;
+    if (stages.isEmpty) return 0;
+    var total = 0;
+    var done = 0.0;
+    for (var i = 0; i < stages.length; i++) {
+      total += stages[i].weight;
+      if (i < cur) done += stages[i].weight;
     }
-    t += _stages[cur].weight * pct / 100;
-    return t.round();
+    if (total == 0) return 0;
+    done += stages[cur].weight * pct / 100;
+    return (done / total * 100).round();
   }
 
-  int issueBadge(AmRole r) => issues
-      .where((i) => i.status == _IStatus.open || (i.status == _IStatus.review && r == AmRole.office))
+  int issueBadge() => issues
+      .where((i) => i.status == _IStatus.open || (i.status == _IStatus.review && myRole == AmRole.office))
       .length;
 
-  int unseen(AmRole r) => notifs.where((n) => n.to.contains(r) && !n.seen.contains(r)).length;
+  int unseen() => notifs.where((n) => !n.seenBy.contains(_uid)).length;
 
-  List<_Notif> notifsFor(AmRole r) => notifs.where((n) => n.to.contains(r)).toList();
-
-  void markSeen(AmRole r) {
-    for (final n in notifs) {
-      if (n.to.contains(r)) n.seen.add(r);
+  Future<void> markSeen() async {
+    final fresh = notifs.where((n) => !n.seenBy.contains(_uid)).toList();
+    if (fresh.isEmpty) return;
+    try {
+      final b = _db.batch();
+      for (final n in fresh) {
+        b.update(_p.collection('notifs').doc(n.id), {
+          'seenBy': FieldValue.arrayUnion([_uid]),
+        });
+      }
+      await b.commit();
+    } catch (_) {
+      // فشل تعليم الإشعارات كمقروءة لا يؤثر على العمل.
     }
-    notifyListeners();
   }
 
-  List<_Task> tasks(AmRole r) {
+  List<_Task> tasks() {
+    final r = myRole;
     final t = <_Task>[];
     final n = next;
     final reviewing = updates.where((x) => x.status == _UStatus.review).length;
+    if (status == _PStatus.stopped) {
+      t.add(const _Task('المشروع متوقف حالياً. لا تُنفَّذ إجراءات حتى يُستأنف.', 0));
+      return t;
+    }
     if (r == AmRole.owner) {
       if (n != null && owner == _Owner.pending) t.add(_Task('طلب اعتماد مرحلة ${n.name} بانتظار قرارك', 1));
       if (reviewing > 0) t.add(_Task('${_ar(reviewing)} تحديث بانتظار مراجعتك', 2));
@@ -209,13 +381,14 @@ class _DemoStore extends ChangeNotifier {
       final open = issues.where((x) => x.status == _IStatus.open).length;
       final returned = updates.where((x) => x.status == _UStatus.returned).length;
       if (n != null && both) t.add(_Task('اكتمل الاعتمادان. ابدأ مرحلة ${n.name}', 1));
+      if (n != null && !requested) t.add(_Task('اطلب اعتماد مرحلة ${n.name}', 1));
       if (open > 0) t.add(_Task('${_ar(open)} ملاحظة بانتظار معالجتك', 3));
       if (returned > 0) t.add(_Task('${_ar(returned)} تحديث أُعيد للتعديل', 2));
       if (pct < 100) t.add(const _Task('أرسل تحديث اليوم بنسبة الإنجاز', 2));
     } else {
-      if (n != null && tech == _Tech.pending) t.add(_Task('راجع الاعتماد الفني لمرحلة ${n.name}', 1));
+      if (n != null && requested && tech == _Tech.pending) t.add(_Task('راجع الاعتماد الفني لمرحلة ${n.name}', 1));
       if (n != null && (tech == _Tech.rejected || owner == _Owner.rejected)) {
-        t.add(const _Task('المرحلة مرفوضة. عدّل التعريف وأعد الإرسال', 1));
+        t.add(const _Task('المرحلة مرفوضة. عدّل التعريف ليُعاد الاعتماد', 1));
       }
       if (reviewing > 0) t.add(_Task('${_ar(reviewing)} تحديث بانتظار مراجعتك', 2));
       final rv = issues.where((x) => x.status == _IStatus.review).length;
@@ -224,161 +397,325 @@ class _DemoStore extends ChangeNotifier {
     return t;
   }
 
-  // ---------- مساعدات ----------
-  void _notify(String text, Iterable<AmRole> to) {
-    notifs.insert(0, _Notif(text, 'الآن', to.toSet()));
-  }
-
-  void _logAppr(AmRole by, String what, String note) {
-    log.add(_Entry(by.label, what, note.trim(), 'الآن'));
-  }
-
-  // ---------- الإجراءات (ترجع نص الخطأ أو null عند النجاح) ----------
-  String? saveDesc(AmRole by, String text) {
-    if (by != AmRole.office) return 'تعديل تعريف المرحلة من صلاحية المكتب الهندسي.';
-    final n = next;
-    if (n == null) return 'لا توجد مرحلة قادمة.';
-    if (text.trim().isEmpty) return 'اكتب وصف المرحلة';
-    desc = text.trim();
-    tech = _Tech.pending;
-    owner = _Owner.notSent;
-    _logAppr(by, 'عدّل تعريف المرحلة وأعاد المراجعة', '');
-    _notify('عدّل المكتب الهندسي تعريف مرحلة ${n.name}', [AmRole.owner]);
-    notifyListeners();
-    return null;
-  }
-
-  String? techDecide(AmRole by, bool approve, String note) {
-    if (by != AmRole.office) return 'الاعتماد الفني من صلاحية المكتب الهندسي فقط.';
-    final n = next;
-    if (n == null) return 'لا توجد مرحلة قادمة.';
-    if (tech != _Tech.pending) return 'تم اتخاذ القرار الفني مسبقاً.';
-    if (!approve && note.trim().isEmpty) return 'اكتب سبب الرفض';
-    tech = approve ? _Tech.approved : _Tech.rejected;
-    // بعد الاعتماد الفني يصل الطلب للمالك مباشرة دون خطوة إرسال منفصلة.
-    if (approve) owner = _Owner.pending;
-    _logAppr(by, approve ? 'اعتمد المرحلة فنياً' : 'رفض المرحلة فنياً', note);
-    _notify(approve ? 'اعتمد المكتب الهندسي فنياً مرحلة ${n.name}. بانتظار موافقتك' : 'رفض المكتب الهندسي مرحلة ${n.name} فنياً',
-        [AmRole.owner]);
-    notifyListeners();
-    return null;
-  }
-
-  String? ownerDecide(AmRole by, bool approve, String note) {
-    if (by != AmRole.owner) return 'قرار المالك لا يُسجَّل إلا من حساب المالك.';
-    final n = next;
-    if (n == null) return 'لا توجد مرحلة قادمة.';
-    if (owner != _Owner.pending) return 'لا يوجد طلب بانتظار قرارك.';
-    if (!approve && note.trim().isEmpty) return 'اكتب سبب الرفض';
-    owner = approve ? _Owner.approved : _Owner.rejected;
-    _logAppr(by, approve ? 'وافق على المرحلة' : 'رفض المرحلة', note);
-    _notify(approve ? 'وافق المالك على مرحلة ${n.name}' : 'رفض المالك مرحلة ${n.name}', [AmRole.office]);
-    if (both) _notify('اكتمل الاعتمادان. يمكنك بدء مرحلة ${n.name}', [AmRole.contractor]);
-    notifyListeners();
-    return null;
-  }
-
-  String? reviewUpdate(AmRole by, _Upd u, bool accept, String note) {
-    if (u.status != _UStatus.review) return 'تمت مراجعة هذا التحديث مسبقاً.';
-    if (!accept && note.trim().isEmpty) return 'اكتب ما يحتاج إلى تعديل';
-    u.status = accept ? _UStatus.accepted : _UStatus.returned;
-    u.decision = note.trim();
-    u.decisionBy = by.label;
-    if (!accept) {
-      issues.insert(0, _Iss(_nid++, note.trim(), by.label, 'الآن', _IStatus.open));
+  // ---------- مساعدات الكتابة ----------
+  Future<String?> _run(Future<String?> Function() body) async {
+    try {
+      return await body();
+    } on FirebaseException catch (e) {
+      return e.code == 'permission-denied'
+          ? 'غير مسموح بهذا الإجراء حسب قواعد الأمان.'
+          : 'تعذّر الحفظ في Firebase (${e.code}).';
+    } catch (_) {
+      return 'تعذّر الحفظ في Firebase.';
     }
-    _notify(accept ? 'قبل ${by.label} تحديث ${u.title}' : 'أعاد ${by.label} تحديث ${u.title} للتعديل',
-        AmRole.values.where((r) => r != by));
-    notifyListeners();
+  }
+
+  String? _need(AmRole by, Set<AmRole> allowed, String msg, {bool needActive = true}) {
+    if (by != myRole || !allowed.contains(by)) return msg;
+    if (needActive && !active) return 'المشروع ${status == _PStatus.stopped ? 'متوقف' : 'مكتمل'}.';
     return null;
   }
 
-  String? addIssue(AmRole by, String text) {
-    if (text.trim().isEmpty) return 'اكتب الملاحظة';
-    issues.insert(0, _Iss(_nid++, text.trim(), by.label, 'الآن', _IStatus.open));
-    _notify('أضاف ${by.label} ملاحظة جديدة', AmRole.values.where((r) => r != by));
-    notifyListeners();
-    return null;
+  void _addLog(dynamic w, AmRole by, String what, String note) {
+    w.set(_p.collection('log').doc(), {
+      'by': by.label,
+      'what': what,
+      'note': note.trim(),
+      'time': _now(),
+      'createdAt': FieldValue.serverTimestamp(),
+    });
   }
 
-  String? closeIssue(AmRole by, _Iss i, bool close, String note) {
-    if (by != AmRole.office) return 'إغلاق الملاحظة من صلاحية المكتب الهندسي.';
-    if (i.status != _IStatus.review) return 'الملاحظة ليست قيد المراجعة.';
-    if (!close && note.trim().isEmpty) return 'اكتب سبب الإعادة';
-    i.log.add(_Entry(by.label, close ? 'أغلق الملاحظة' : 'أعاد فتح الملاحظة', note.trim(), 'الآن'));
-    i.status = close ? _IStatus.closed : _IStatus.open;
-    _notify(close ? 'أُغلقت الملاحظة ${_ar(i.id)}' : 'أُعيد فتح الملاحظة ${_ar(i.id)}', [AmRole.owner, AmRole.contractor]);
-    notifyListeners();
-    return null;
+  void _addNotif(dynamic w, String text, Iterable<AmRole> to) {
+    w.set(_p.collection('notifs').doc(), {
+      'text': text,
+      'time': _now(),
+      'toRoles': to.map((r) => r.name).toList(),
+      'seenBy': <String>[],
+      'createdAt': FieldValue.serverTimestamp(),
+    });
   }
 
-  // ---------- إجراءات المقاول ----------
-  String? submitUpdate(AmRole by, String title, int newPct, String notes, int photos) {
-    if (by != AmRole.contractor) return 'إرسال التحديث من صلاحية المقاول.';
-    if (notes.trim().isEmpty) return 'اكتب ملاحظات التحديث';
-    if (newPct < pct) return 'نسبة الإنجاز لا تقل عن النسبة الحالية (${_ar(pct)}%).';
-    updates.insert(0, _Upd(_nid++, title, newPct, notes.trim(), 'الآن • المقاول', photos, _UStatus.review));
-    pct = newPct;
-    _notify('أرسل المقاول تحديثاً جديداً: $title', [AmRole.office, AmRole.owner]);
-    notifyListeners();
-    return null;
-  }
+  Iterable<AmRole> _others(AmRole by) => AmRole.values.where((r) => r != by);
 
-  String? resolveIssue(AmRole by, _Iss i, String note) {
-    if (by != AmRole.contractor) return 'معالجة الملاحظة من صلاحية المقاول.';
-    if (i.status != _IStatus.open) return 'الملاحظة ليست مفتوحة.';
-    if (note.trim().isEmpty) return 'اكتب ما تمت معالجته';
-    i.log.add(_Entry(by.label, 'عالج الملاحظة', note.trim(), 'الآن'));
-    i.status = _IStatus.review;
-    _notify('عالج المقاول الملاحظة ${_ar(i.id)} وتنتظر إغلاقك', [AmRole.office]);
-    notifyListeners();
-    return null;
-  }
+  DocumentReference<Map<String, dynamic>> _stageRef(String id) => _p.collection('stages').doc(id);
 
-  String? startNext(AmRole by) {
-    if (by != AmRole.contractor) return 'بدء المرحلة من صلاحية المقاول.';
-    final n = next;
-    if (n == null) return 'لا توجد مرحلة قادمة.';
-    if (!both) return 'لا تبدأ المرحلة قبل اعتماد المكتب الهندسي والمالك معاً.';
-    if (pct < 100) return 'أنهِ أعمال المرحلة الحالية (١٠٠٪) أولاً بتحديث يومي.';
-    cur++;
-    pct = 0;
-    tech = _Tech.pending;
-    owner = _Owner.notSent;
-    desc = null;
-    log.add(_Entry(by.label, 'بدأ مرحلة ${n.name}', '', 'الآن'));
-    _notify('بدأ المقاول مرحلة ${n.name}', [AmRole.office, AmRole.owner]);
-    notifyListeners();
-    return null;
-  }
+  // ---------- المكتب: تعريف المراحل وحالة المشروع ----------
+  Future<String?> editStage(AmRole by, String id, String name, String period, int weight, String desc) => _run(() async {
+        final e = _need(by, {AmRole.office}, 'تعريف المراحل من صلاحية المكتب الهندسي.');
+        if (e != null) return e;
+        final i = stages.indexWhere((s) => s.id == id);
+        if (i < 0) return 'المرحلة غير موجودة.';
+        if (i <= cur) return 'لا يمكن تعديل مرحلة بدأت أو انتهت.';
+        if (name.trim().isEmpty) return 'اكتب اسم المرحلة';
+        if (weight < 1 || weight > 100) return 'وزن المرحلة بين ١ و١٠٠';
+        final isNext = i == cur + 1;
+        final b = _db.batch();
+        b.update(_stageRef(id), {
+          'name': name.trim(),
+          'period': period.trim(),
+          'weight': weight,
+          'desc': desc.trim(),
+          if (isNext) 'tech': 'pending',
+          if (isNext) 'owner': 'notSent',
+        });
+        _addLog(b, by, isNext ? 'عدّل تعريف مرحلة ${name.trim()} وأعاد المراجعة' : 'عدّل تعريف مرحلة ${name.trim()}', '');
+        if (isNext) _addNotif(b, 'عدّل المكتب الهندسي تعريف مرحلة ${name.trim()}', [AmRole.owner, AmRole.contractor]);
+        await b.commit();
+        return null;
+      });
+
+  Future<String?> addStage(AmRole by, String name, String period, int weight, String desc) => _run(() async {
+        final e = _need(by, {AmRole.office}, 'تعريف المراحل من صلاحية المكتب الهندسي.');
+        if (e != null) return e;
+        if (name.trim().isEmpty) return 'اكتب اسم المرحلة';
+        if (weight < 1 || weight > 100) return 'وزن المرحلة بين ١ و١٠٠';
+        final order = stages.isEmpty ? 1 : stages.last.order + 1;
+        final b = _db.batch();
+        b.set(_p.collection('stages').doc(), {
+          'order': order,
+          'name': name.trim(),
+          'period': period.trim().isEmpty ? 'تُحدَّد لاحقاً' : period.trim(),
+          'weight': weight,
+          'desc': desc.trim(),
+          'tech': 'pending',
+          'owner': 'notSent',
+          'requested': false,
+        });
+        _addLog(b, by, 'أضاف مرحلة ${name.trim()}', '');
+        await b.commit();
+        return null;
+      });
+
+  Future<String?> deleteStage(AmRole by, String id) => _run(() async {
+        final e = _need(by, {AmRole.office}, 'تعريف المراحل من صلاحية المكتب الهندسي.');
+        if (e != null) return e;
+        final i = stages.indexWhere((s) => s.id == id);
+        if (i < 0) return 'المرحلة غير موجودة.';
+        if (i <= cur + 1) return 'لا يمكن حذف المرحلة الحالية أو القادمة.';
+        final b = _db.batch();
+        b.delete(_stageRef(id));
+        _addLog(b, by, 'حذف مرحلة ${stages[i].name}', '');
+        await b.commit();
+        return null;
+      });
+
+  Future<String?> setStatus(AmRole by, _PStatus s) => _run(() async {
+        final e = _need(by, {AmRole.office}, 'تغيير حالة المشروع من صلاحية المكتب الهندسي.', needActive: false);
+        if (e != null) return e;
+        if (s == status) return null;
+        final label = switch (s) {
+          _PStatus.inProgress => 'قيد التنفيذ',
+          _PStatus.stopped => 'متوقف',
+          _PStatus.completed => 'مكتمل',
+        };
+        final b = _db.batch();
+        b.update(_p, {'status': s.name});
+        _addLog(b, by, 'غيّر حالة المشروع إلى $label', '');
+        _addNotif(b, 'أصبحت حالة المشروع: $label', _others(by));
+        await b.commit();
+        return null;
+      });
+
+  // ---------- دورة الاعتماد ----------
+  Future<String?> requestApproval(AmRole by) => _run(() async {
+        final e = _need(by, {AmRole.contractor}, 'طلب الاعتماد من صلاحية المقاول.');
+        if (e != null) return e;
+        final n = next;
+        if (n == null) return 'لا توجد مرحلة قادمة.';
+        if (n.requested) return 'أُرسل الطلب مسبقاً.';
+        final b = _db.batch();
+        b.update(_stageRef(n.id), {'requested': true, 'tech': 'pending', 'owner': 'notSent'});
+        _addLog(b, by, 'طلب اعتماد مرحلة ${n.name}', '');
+        _addNotif(b, 'طلب المقاول اعتماد مرحلة ${n.name}', [AmRole.office]);
+        await b.commit();
+        return null;
+      });
+
+  Future<String?> techDecide(AmRole by, bool approve, String note) => _run(() async {
+        final e = _need(by, {AmRole.office}, 'الاعتماد الفني من صلاحية المكتب الهندسي فقط.');
+        if (e != null) return e;
+        final n = next;
+        if (n == null) return 'لا توجد مرحلة قادمة.';
+        if (!approve && note.trim().isEmpty) return 'اكتب سبب الرفض';
+        return _db.runTransaction<String?>((t) async {
+          final m = (await t.get(_stageRef(n.id))).data();
+          if (m == null) return 'المرحلة غير موجودة.';
+          if (m['requested'] != true) return 'بانتظار طلب المقاول لاعتماد المرحلة.';
+          if (m['tech'] != 'pending') return 'تم اتخاذ القرار الفني مسبقاً.';
+          t.update(_stageRef(n.id), {
+            'tech': approve ? 'approved' : 'rejected',
+            if (approve) 'owner': 'pending',
+          });
+          _addLog(t, by, approve ? 'اعتمد المرحلة فنياً' : 'رفض المرحلة فنياً', note);
+          _addNotif(
+              t,
+              approve
+                  ? 'اعتمد المكتب الهندسي فنياً مرحلة ${n.name}. بانتظار موافقتك'
+                  : 'رفض المكتب الهندسي مرحلة ${n.name} فنياً',
+              approve ? [AmRole.owner] : [AmRole.owner, AmRole.contractor]);
+          return null;
+        });
+      });
+
+  Future<String?> ownerDecide(AmRole by, bool approve, String note) => _run(() async {
+        final e = _need(by, {AmRole.owner}, 'قرار المالك لا يُسجَّل إلا من حساب المالك.');
+        if (e != null) return e;
+        final n = next;
+        if (n == null) return 'لا توجد مرحلة قادمة.';
+        if (!approve && note.trim().isEmpty) return 'اكتب سبب الرفض';
+        return _db.runTransaction<String?>((t) async {
+          final m = (await t.get(_stageRef(n.id))).data();
+          if (m == null) return 'المرحلة غير موجودة.';
+          if (m['owner'] != 'pending') return 'لا يوجد طلب بانتظار قرارك.';
+          t.update(_stageRef(n.id), {'owner': approve ? 'approved' : 'rejected'});
+          _addLog(t, by, approve ? 'وافق على المرحلة' : 'رفض المرحلة', note);
+          _addNotif(t, approve ? 'وافق المالك على مرحلة ${n.name}' : 'رفض المالك مرحلة ${n.name}',
+              approve ? [AmRole.office, AmRole.contractor] : [AmRole.office, AmRole.contractor]);
+          if (approve) _addNotif(t, 'اكتمل الاعتمادان. يمكنك بدء مرحلة ${n.name}', [AmRole.contractor]);
+          return null;
+        });
+      });
+
+  Future<String?> startNext(AmRole by) => _run(() async {
+        final e = _need(by, {AmRole.contractor}, 'بدء المرحلة من صلاحية المقاول.');
+        if (e != null) return e;
+        final n = next;
+        if (n == null) return 'لا توجد مرحلة قادمة.';
+        if (!both) return 'لا تبدأ المرحلة قبل اعتماد المكتب الهندسي والمالك معاً.';
+        if (pct < 100) return 'أنهِ أعمال المرحلة الحالية (١٠٠٪) أولاً بتحديث يومي.';
+        final b = _db.batch();
+        b.update(_p, {'curStage': n.id, 'pct': 0});
+        _addLog(b, by, 'بدأ مرحلة ${n.name}', '');
+        _addNotif(b, 'بدأ المقاول مرحلة ${n.name}', [AmRole.office, AmRole.owner]);
+        await b.commit();
+        return null;
+      });
+
+  // ---------- التحديثات ----------
+  Future<String?> submitUpdate(AmRole by, String title, int newPct, String notes, int photos) => _run(() async {
+        final e = _need(by, {AmRole.contractor}, 'إرسال التحديث من صلاحية المقاول.');
+        if (e != null) return e;
+        if (notes.trim().isEmpty) return 'اكتب ملاحظات التحديث';
+        if (newPct < pct) return 'نسبة الإنجاز لا تقل عن النسبة الحالية (${_ar(pct)}%).';
+        final b = _db.batch();
+        b.set(_p.collection('updates').doc(), {
+          'title': title,
+          'pct': newPct,
+          'notes': notes.trim(),
+          'photos': photos,
+          'status': 'review',
+          'decision': '',
+          'decisionBy': '',
+          'time': '${_now()} • المقاول',
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        if (newPct != pct) b.update(_p, {'pct': newPct});
+        _addNotif(b, 'أرسل المقاول تحديثاً جديداً: $title', [AmRole.office, AmRole.owner]);
+        await b.commit();
+        return null;
+      });
+
+  Future<String?> reviewUpdate(AmRole by, String id, bool accept, String note) => _run(() async {
+        final e = _need(by, {AmRole.office, AmRole.owner}, 'مراجعة التحديثات من صلاحية المكتب والمالك.');
+        if (e != null) return e;
+        if (!accept && note.trim().isEmpty) return 'اكتب ما يحتاج إلى تعديل';
+        final ref = _p.collection('updates').doc(id);
+        return _db.runTransaction<String?>((t) async {
+          final m = (await t.get(ref)).data();
+          if (m == null) return 'التحديث غير موجود.';
+          if (m['status'] != 'review') return 'تمت مراجعة هذا التحديث مسبقاً.';
+          final title = _str(m['title']);
+          t.update(ref, {
+            'status': accept ? 'accepted' : 'returned',
+            'decision': note.trim(),
+            'decisionBy': by.label,
+          });
+          if (!accept) {
+            t.set(_p.collection('issues').doc(), {
+              'text': note.trim(),
+              'from': by.label,
+              'time': _now(),
+              'status': 'open',
+              'log': <Map<String, dynamic>>[],
+              'createdAt': FieldValue.serverTimestamp(),
+            });
+          }
+          _addNotif(t, accept ? 'قبل ${by.label} تحديث $title' : 'أعاد ${by.label} تحديث $title للتعديل', _others(by));
+          return null;
+        });
+      });
+
+  // ---------- الملاحظات ----------
+  Future<String?> addIssue(AmRole by, String text) => _run(() async {
+        final e = _need(by, {AmRole.office, AmRole.owner}, 'إضافة الملاحظات من صلاحية المكتب والمالك.');
+        if (e != null) return e;
+        if (text.trim().isEmpty) return 'اكتب الملاحظة';
+        final b = _db.batch();
+        b.set(_p.collection('issues').doc(), {
+          'text': text.trim(),
+          'from': by.label,
+          'time': _now(),
+          'status': 'open',
+          'log': <Map<String, dynamic>>[],
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        _addNotif(b, 'أضاف ${by.label} ملاحظة جديدة', _others(by));
+        await b.commit();
+        return null;
+      });
+
+  Future<String?> resolveIssue(AmRole by, String id, String note) => _run(() async {
+        final e = _need(by, {AmRole.contractor}, 'معالجة الملاحظة من صلاحية المقاول.');
+        if (e != null) return e;
+        if (note.trim().isEmpty) return 'اكتب ما تمت معالجته';
+        final ref = _p.collection('issues').doc(id);
+        return _db.runTransaction<String?>((t) async {
+          final m = (await t.get(ref)).data();
+          if (m == null) return 'الملاحظة غير موجودة.';
+          if (m['status'] != 'open') return 'الملاحظة ليست مفتوحة.';
+          t.update(ref, {
+            'status': 'review',
+            'log': FieldValue.arrayUnion([_Entry(by.label, 'عالج الملاحظة', note.trim(), _now()).toMap()]),
+          });
+          _addNotif(t, 'عالج المقاول ملاحظة وتنتظر إغلاقك', [AmRole.office]);
+          return null;
+        });
+      });
+
+  Future<String?> closeIssue(AmRole by, String id, bool close, String note) => _run(() async {
+        final e = _need(by, {AmRole.office}, 'إغلاق الملاحظة من صلاحية المكتب الهندسي.');
+        if (e != null) return e;
+        if (!close && note.trim().isEmpty) return 'اكتب سبب الإعادة';
+        final ref = _p.collection('issues').doc(id);
+        return _db.runTransaction<String?>((t) async {
+          final m = (await t.get(ref)).data();
+          if (m == null) return 'الملاحظة غير موجودة.';
+          if (m['status'] != 'review') return 'الملاحظة ليست قيد المراجعة.';
+          t.update(ref, {
+            'status': close ? 'closed' : 'open',
+            'log': FieldValue.arrayUnion(
+                [_Entry(by.label, close ? 'أغلق الملاحظة' : 'أعاد فتح الملاحظة', note.trim(), _now()).toMap()]),
+          });
+          _addNotif(t, close ? 'أُغلقت ملاحظة' : 'أُعيد فتح ملاحظة', [AmRole.owner, AmRole.contractor]);
+          return null;
+        });
+      });
 }
 
-final _store = _DemoStore();
+// ================================================================ الواجهة
 
-// ================================================================ الواجهات العامة
-
-/// واجهة المكتب الهندسي.
-class OfficeOverview extends StatelessWidget {
-  final int initialTab;
-
-  /// يُستدعى عند الضغط على سهم الرجوع أو على اسم الحساب (مثلاً للعودة لتسجيل الدخول).
-  final VoidCallback? onBack;
-
-  const OfficeOverview({super.key, this.initialTab = 0, this.onBack});
-
-  @override
-  Widget build(BuildContext context) =>
-      ProjectShell(role: AmRole.office, initialTab: initialTab, onBack: onBack);
-}
-
-/// الواجهة المشتركة. التبويب: 0 نظرة عامة، 1 العمليات/اعتماد المرحلة،
+/// الواجهة المشتركة. التبويب: 0 نظرة عامة، 1 العمليات/اعتماد المرحلة/تنفيذ المرحلة،
 /// 2 التحديث اليومي، 3 الملاحظات، 4 المستندات.
+/// الدور يُقرأ من عضوية المستخدم في المشروع.
 class ProjectShell extends StatefulWidget {
-  final AmRole role;
+  final String projectId;
   final int initialTab;
+
+  /// يُستدعى عند الضغط على سهم الرجوع أو اسم الحساب. الافتراضي: الرجوع للشاشة السابقة.
   final VoidCallback? onBack;
 
-  const ProjectShell({super.key, required this.role, this.initialTab = 0, this.onBack});
+  const ProjectShell({super.key, required this.projectId, this.initialTab = 0, this.onBack});
 
   @override
   State<ProjectShell> createState() => _ProjectShellState();
@@ -386,6 +723,7 @@ class ProjectShell extends StatefulWidget {
 
 class _ProjectShellState extends State<ProjectShell> {
   late int _tab = widget.initialTab;
+  late final _ProjectStore _store = _ProjectStore(widget.projectId);
   _IStatus? _filter;
   final _scroll = ScrollController();
   final _newNote = TextEditingController();
@@ -393,12 +731,13 @@ class _ProjectShellState extends State<ProjectShell> {
   double _updPct = 0;
   int _updPhotos = 0;
 
-  AmRole get _role => widget.role;
+  AmRole get _role => _store.myRole;
 
   @override
   void initState() {
     super.initState();
     _store.addListener(_changed);
+    _store.start();
   }
 
   void _changed() {
@@ -408,6 +747,7 @@ class _ProjectShellState extends State<ProjectShell> {
   @override
   void dispose() {
     _store.removeListener(_changed);
+    _store.dispose();
     _scroll.dispose();
     _newNote.dispose();
     _updNotes.dispose();
@@ -419,6 +759,14 @@ class _ProjectShellState extends State<ProjectShell> {
     setState(() => _tab = i);
     if (_scroll.hasClients) {
       _scroll.animateTo(0, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+    }
+  }
+
+  void _back() {
+    if (widget.onBack != null) {
+      widget.onBack!();
+    } else {
+      Navigator.of(context).maybePop();
     }
   }
 
@@ -435,9 +783,16 @@ class _ProjectShellState extends State<ProjectShell> {
 
   void _res(String? err, String ok) => _toast(err ?? ok, bad: err != null);
 
+  /// ينتظر نتيجة إجراء على Firebase ثم يعرض رسالتها.
+  Future<void> _resA(Future<String?> f, String ok) async {
+    final err = await f;
+    if (!mounted) return;
+    _res(err, ok);
+  }
+
   void _openNotifs(_Pal p) {
-    _store.markSeen(_role);
-    final list = _store.notifsFor(_role);
+    final list = List<_Notif>.of(_store.notifs);
+    _store.markSeen();
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -482,35 +837,48 @@ class _ProjectShellState extends State<ProjectShell> {
     );
   }
 
-  Future<void> _editDesc() async {
-    final n = _store.next;
-    if (n == null) return;
-    final c = TextEditingController(text: _store.desc ?? n.desc);
-    final v = await showDialog<String>(
+  /// نافذة إضافة أو تعديل مرحلة. ترجع null عند الإلغاء.
+  Future<({String name, String period, int weight, String desc})?> _stageDialog({_Stage? s}) {
+    return showDialog<({String name, String period, int weight, String desc})>(
+      context: context,
+      builder: (_) => _StageDialog(stage: s, isNext: s != null && _store.next?.id == s.id),
+    );
+  }
+
+  Future<void> _editStage(_Stage s) async {
+    final v = await _stageDialog(s: s);
+    if (v == null) return;
+    _resA(_store.editStage(_role, s.id, v.name, v.period, v.weight, v.desc), 'حُفظ تعريف المرحلة');
+  }
+
+  Future<void> _addStage() async {
+    final v = await _stageDialog();
+    if (v == null) return;
+    _resA(_store.addStage(_role, v.name, v.period, v.weight, v.desc), 'أُضيفت المرحلة');
+  }
+
+  Future<void> _confirmDelete(_Stage s) async {
+    final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          title: const Text('تعديل تعريف المرحلة'),
-          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            TextField(controller: c, minLines: 3, maxLines: 6),
-            const SizedBox(height: 8),
-            const Text('الحفظ يعيد الاعتمادين إلى بداية المراجعة.', style: TextStyle(fontSize: 12.5)),
-          ]),
+          title: const Text('حذف المرحلة'),
+          content: Text('حذف مرحلة ${s.name}؟'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('حفظ التعريف')),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف')),
           ],
         ),
       ),
     );
-    c.dispose();
-    if (v == null) return;
-    _res(_store.saveDesc(_role, v), 'حُفظ التعريف وأُعيدت المراجعة');
+    if (ok != true) return;
+    _resA(_store.deleteStage(_role, s.id), 'حُذفت المرحلة');
   }
 
-  void _addIssue() {
-    final err = _store.addIssue(_role, _newNote.text);
+  Future<void> _addIssue() async {
+    final err = await _store.addIssue(_role, _newNote.text);
+    if (!mounted) return;
     if (err == null) _newNote.clear();
     _res(err, 'أُضيفت الملاحظة');
   }
@@ -519,6 +887,28 @@ class _ProjectShellState extends State<ProjectShell> {
   @override
   Widget build(BuildContext context) {
     final p = _Pal(Theme.of(context).brightness == Brightness.dark);
+    if (_store.loading) {
+      return Scaffold(backgroundColor: p.bg, body: const Center(child: CircularProgressIndicator()));
+    }
+    if (_store.fatal != null) {
+      return Scaffold(
+        backgroundColor: p.bg,
+        body: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.error_outline_rounded, size: 40, color: p.bad.fg),
+                const SizedBox(height: 12),
+                Text(_store.fatal!, textAlign: TextAlign.center, style: TextStyle(fontFamily: _body, color: p.ink)),
+                const SizedBox(height: 16),
+                FilledButton(onPressed: _back, child: const Text('رجوع')),
+              ]),
+            ),
+          ),
+        ),
+      );
+    }
     final pages = <List<Widget>>[
       _overviewPage(p),
       _opsPage(p),
@@ -545,16 +935,27 @@ class _ProjectShellState extends State<ProjectShell> {
                     _TopBar(
                       p: p,
                       role: _role,
-                      unread: _store.unseen(_role),
-                      onBack: widget.onBack,
+                      unread: _store.unseen(),
+                      onBack: _back,
                       onBell: () => _openNotifs(p),
                     ),
+                    if (_store.syncError != null) ...[
+                      const SizedBox(height: 10),
+                      _Note(tint: p.bad, icon: Icons.cloud_off_rounded, text: _store.syncError!),
+                    ],
                     const SizedBox(height: 14),
-                    _Crumb(p: p),
+                    _Crumb(
+                      p: p,
+                      name: _store.name,
+                      location: _store.location,
+                      status: _store.status,
+                      canEdit: _role == AmRole.office,
+                      onStatus: (s) => _resA(_store.setStatus(_role, s), 'تم تحديث حالة المشروع'),
+                    ),
                     const SizedBox(height: 14),
                     _Hero(percent: _store.overall),
                     const SizedBox(height: 14),
-                    _Tabs(p: p, role: _role, selected: _tab, issues: _store.issueBadge(_role), onTab: _go),
+                    _Tabs(p: p, role: _role, selected: _tab, issues: _store.issueBadge(), onTab: _go),
                     const SizedBox(height: 14),
                     for (var i = 0; i < items.length; i++) ...[
                       if (i > 0) const SizedBox(height: 14),
@@ -562,17 +963,8 @@ class _ProjectShellState extends State<ProjectShell> {
                     ],
                     const SizedBox(height: 18),
                     Center(
-                      child: Text('بيانات المشروع تجريبية للعرض فقط.', style: TextStyle(fontSize: 12.5, color: p.muted)),
-                    ),
-                    Center(
-                      child: TextButton(
-                        onPressed: () {
-                          _store.reset();
-                          _toast('أُعيدت بيانات العرض');
-                        },
-                        style: TextButton.styleFrom(foregroundColor: p.brand),
-                        child: const Text('إعادة ضبط بيانات العرض'),
-                      ),
+                      child: Text('متصل بـ Firebase • البيانات مشتركة بين الأجهزة.',
+                          style: TextStyle(fontSize: 12.5, color: p.muted)),
                     ),
                   ],
                 ),
@@ -588,7 +980,7 @@ class _ProjectShellState extends State<ProjectShell> {
 
   List<Widget> _overviewPage(_Pal p) {
     final next = _store.next;
-    final t = _store.tasks(_role);
+    final t = _store.tasks();
     return [
       _Card(p: p, children: [
         _CardHead(p: p, icon: Icons.flag_outlined, title: 'المطلوب منك الآن'),
@@ -611,16 +1003,22 @@ class _ProjectShellState extends State<ProjectShell> {
       ]),
       if (next != null) ...[
         _SectionHead(p: p, title: 'المرحلة القادمة', sub: 'تابع الاعتمادين قبل بدء التنفيذ'),
-        _NextStage(p: p, stage: next, desc: _store.desc ?? next.desc, number: _store.cur + 2, approved: _store.both),
+        _NextStage(
+          p: p,
+          stage: next,
+          number: _store.cur + 2,
+          total: _store.stages.length,
+          approved: _store.both,
+        ),
         _approvalsCard(p, next),
       ],
       _Card(p: p, children: [
-        _CardHead(p: p, title: 'مراحل المشروع', trailing: _Pill('قيد التنفيذ', p.info)),
-        for (var i = 0; i < _stages.length; i++)
+        _CardHead(p: p, title: 'مراحل المشروع', trailing: _statusPill(p, _store.status)),
+        for (var i = 0; i < _store.stages.length; i++)
           _StageRow(
             p: p,
             index: i,
-            stage: _stages[i],
+            stage: _store.stages[i],
             current: _store.cur,
             progress: _store.pct,
             nextApproved: _store.both,
@@ -632,7 +1030,7 @@ class _ProjectShellState extends State<ProjectShell> {
 
   Widget _approvalsCard(_Pal p, _Stage next) {
     final techPill = switch (_store.tech) {
-      _Tech.pending => _Pill('بانتظار مراجعة المكتب', p.sand),
+      _Tech.pending => _Pill(_store.requested ? 'بانتظار مراجعة المكتب' : 'بانتظار طلب المقاول', p.sand),
       _Tech.approved => _Pill('معتمد', p.ok),
       _Tech.rejected => _Pill('مرفوض', p.bad),
     };
@@ -647,7 +1045,7 @@ class _ProjectShellState extends State<ProjectShell> {
       _CardHead(
         p: p,
         title: 'حالة الاعتمادات',
-        trailing: Text('${_store.approvedCount} / 2', style: TextStyle(fontSize: 13, color: p.muted)),
+        trailing: Text('${_ar(_store.approvedCount)} / ${_ar(2)}', style: TextStyle(fontSize: 13, color: p.muted)),
       ),
       _ApprRow(p: p, icon: Icons.description_outlined, title: 'الاعتماد الفني', sub: 'المكتب الهندسي', pill: techPill),
       Divider(height: 1, color: p.line),
@@ -662,11 +1060,17 @@ class _ProjectShellState extends State<ProjectShell> {
     ]);
   }
 
-  // ================================================================ العمليات / اعتماد المرحلة
+  Widget _statusPill(_Pal p, _PStatus s) => switch (s) {
+        _PStatus.inProgress => _Pill('قيد التنفيذ', p.info),
+        _PStatus.stopped => _Pill('متوقف', p.bad),
+        _PStatus.completed => _Pill('مكتمل', p.ok),
+      };
+
+  // ================================================================ العمليات / اعتماد المرحلة / تنفيذ المرحلة
 
   Widget _logCard(_Pal p) => _Card(p: p, children: [
         _CardHead(p: p, title: 'سجل القرارات'),
-        for (final e in _store.log.reversed) _LogItem(p: p, e: e),
+        for (final e in _store.log.reversed.take(30)) _LogItem(p: p, e: e),
       ]);
 
   List<Widget> _scopeFiles(_Pal p) => [
@@ -681,94 +1085,67 @@ class _ProjectShellState extends State<ProjectShell> {
         _Card(p: p, children: [
           _CardHead(p: p, title: 'اكتملت جميع المراحل'),
           Text('لا توجد مرحلة قادمة تحتاج اعتماداً.', style: TextStyle(color: p.muted, fontSize: 13)),
-        ])
+          if (_role == AmRole.office)
+            OutlinedButton.icon(
+              onPressed: _addStage,
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('إضافة مرحلة'),
+            ),
+        ]),
+        if (_store.log.isNotEmpty) _logCard(p),
       ];
     }
     final stageCard = _NextStage(
       p: p,
       stage: next,
-      desc: _store.desc ?? next.desc,
       number: _store.cur + 2,
+      total: _store.stages.length,
       approved: _store.both,
-      onEdit: (_role == AmRole.office && !_store.both) ? _editDesc : null,
+      onEdit: (_role == AmRole.office && !_store.both && _store.active) ? () => _editStage(next) : null,
     );
-
-    if (_role == AmRole.contractor) return _contractorOps(p, next, stageCard);
-
-    if (_role == AmRole.owner) {
-      final ownerPill = switch (_store.owner) {
-        _Owner.notSent => _Pill('لم يصل بعد', p.neutral),
-        _Owner.pending => _Pill('بانتظار قرارك', p.sand),
-        _Owner.approved => _Pill('وافقت', p.ok),
-        _Owner.rejected => _Pill('رفضت', p.bad),
-      };
-      return [
-        stageCard,
-        _Card(p: p, children: [
-          _CardHead(p: p, icon: Icons.description_outlined, title: 'طلب اعتماد المرحلة', trailing: ownerPill),
-          if (_store.owner == _Owner.notSent)
-            Text('يصلك الطلب بعد أن يراجع المكتب الهندسي المرحلة ويعتمدها فنياً.',
-                style: TextStyle(fontSize: 13, color: p.muted))
-          else ...[
-            Text('اطلع على النطاق وسجّل قرارك عند وصول الطلب.', style: TextStyle(fontSize: 13, color: p.muted)),
-            ..._scopeFiles(p),
-          ],
-          if (_store.owner == _Owner.pending)
-            _DecisionBox(
-              p: p,
-              label: 'ملاحظة القرار',
-              hint: 'مطلوبة عند الرفض',
-              approve: 'موافقة على المرحلة',
-              reject: 'رفض مع ملاحظة',
-              onApprove: (n) => _res(_store.ownerDecide(_role, true, n), 'تمت الموافقة'),
-              onReject: (n) => _res(_store.ownerDecide(_role, false, n), 'سُجّل الرفض'),
-            ),
-        ]),
-        _approvalsCard(p, next),
-        if (_store.log.isNotEmpty) _logCard(p),
-      ];
-    }
-
-    // المكتب الهندسي
-    final techPill = switch (_store.tech) {
-      _Tech.pending => _Pill('بانتظار المراجعة', p.sand),
-      _Tech.approved => _Pill('معتمد فنياً', p.ok),
-      _Tech.rejected => _Pill('مرفوض', p.bad),
+    return switch (_role) {
+      AmRole.owner => _ownerOps(p, next, stageCard),
+      AmRole.contractor => _contractorOps(p, next, stageCard),
+      AmRole.office => _officeOps(p, next, stageCard),
     };
-    final ownerMsg = switch (_store.owner) {
-      _Owner.notSent => '',
-      _Owner.pending => 'اعتُمدت فنياً. بقي اعتماد المالك.',
-      _Owner.approved => 'وافق المالك على المرحلة.',
-      _Owner.rejected => 'رفض المالك المرحلة. عدّل التعريف ثم أعد المراجعة.',
+  }
+
+  List<Widget> _ownerOps(_Pal p, _Stage next, Widget stageCard) {
+    final ownerPill = switch (_store.owner) {
+      _Owner.notSent => _Pill('لم يصل بعد', p.neutral),
+      _Owner.pending => _Pill('بانتظار قرارك', p.sand),
+      _Owner.approved => _Pill('وافقت', p.ok),
+      _Owner.rejected => _Pill('رفضت', p.bad),
     };
     return [
       stageCard,
       _Card(p: p, children: [
-        _CardHead(p: p, icon: Icons.description_outlined, title: 'مراجعة الاعتماد الفني', trailing: techPill),
-        Text('راجع ملفات نطاق المرحلة ثم اعتمدها أو ارفضها مع السبب.', style: TextStyle(fontSize: 13, color: p.muted)),
-        ..._scopeFiles(p),
-        if (_store.tech == _Tech.pending)
+        _CardHead(p: p, icon: Icons.description_outlined, title: 'طلب اعتماد المرحلة', trailing: ownerPill),
+        if (_store.owner == _Owner.notSent)
+          Text('يصلك الطلب بعد أن يطلب المقاول اعتماد المرحلة ويعتمدها المكتب الهندسي فنياً.',
+              style: TextStyle(fontSize: 13, color: p.muted))
+        else ...[
+          Text('اطلع على النطاق وسجّل قرارك عند وصول الطلب.', style: TextStyle(fontSize: 13, color: p.muted)),
+          ..._scopeFiles(p),
+        ],
+        if (_store.owner == _Owner.pending)
           _DecisionBox(
             p: p,
             label: 'ملاحظة القرار',
             hint: 'مطلوبة عند الرفض',
-            approve: 'اعتماد فني',
+            approve: 'موافقة على المرحلة',
             reject: 'رفض مع ملاحظة',
-            onApprove: (n) => _res(_store.techDecide(_role, true, n), 'تم الاعتماد الفني'),
-            onReject: (n) => _res(_store.techDecide(_role, false, n), 'سُجّل الرفض'),
+            onApprove: (n) => _resA(_store.ownerDecide(_role, true, n), 'تمت الموافقة'),
+            onReject: (n) => _resA(_store.ownerDecide(_role, false, n), 'سُجّل الرفض'),
           ),
       ]),
-      if (_store.tech == _Tech.approved)
-        _Note(tint: _store.owner == _Owner.approved ? p.ok : p.sand,
-            icon: _store.owner == _Owner.approved ? Icons.check_rounded : Icons.schedule_rounded,
-            text: ownerMsg),
       _approvalsCard(p, next),
       if (_store.log.isNotEmpty) _logCard(p),
     ];
   }
 
   List<Widget> _contractorOps(_Pal p, _Stage next, Widget stageCard) {
-    final curStage = _stages[_store.cur];
+    final curStage = _store.curStage!;
     final ready = _store.both;
     final msg = ready
         ? (_store.pct >= 100
@@ -777,7 +1154,7 @@ class _ProjectShellState extends State<ProjectShell> {
         : 'لا تبدأ المرحلة قبل اعتماد المكتب الهندسي والمالك معاً.';
     return [
       _Card(p: p, children: [
-        _CardHead(p: p, icon: Icons.construction_rounded, title: 'المرحلة الحالية', trailing: _Pill('قيد التنفيذ', p.info)),
+        _CardHead(p: p, icon: Icons.construction_rounded, title: 'المرحلة الحالية', trailing: _statusPill(p, _store.status)),
         Text(curStage.name, style: const TextStyle(fontWeight: FontWeight.w600)),
         Text(_ar(curStage.period), style: TextStyle(fontSize: 12.5, color: p.muted)),
         Row(children: [
@@ -788,12 +1165,105 @@ class _ProjectShellState extends State<ProjectShell> {
       ]),
       stageCard,
       _Card(p: p, children: [
+        _CardHead(p: p, icon: Icons.fact_check_outlined, title: 'طلب اعتماد المرحلة القادمة'),
+        if (!_store.requested) ...[
+          Text('اطلب اعتماد المرحلة القادمة ليراجعها المكتب الهندسي ثم المالك.',
+              style: TextStyle(fontSize: 13, color: p.muted)),
+          FilledButton(
+            style: _filledStyle(p),
+            onPressed: () => _resA(_store.requestApproval(_role), 'أُرسل طلب الاعتماد'),
+            child: const Text('طلب اعتماد المرحلة'),
+          ),
+        ] else
+          _Note(tint: p.info, icon: Icons.schedule_rounded, text: 'أُرسل الطلب. تابع حالة الاعتمادين أدناه.'),
+      ]),
+      _Card(p: p, children: [
         _CardHead(p: p, icon: Icons.play_arrow_rounded, title: 'بدء المرحلة القادمة'),
-        _Note(tint: ready && _store.pct >= 100 ? p.ok : p.sand, icon: ready ? Icons.check_rounded : Icons.lock_outline_rounded, text: msg),
+        _Note(
+            tint: ready && _store.pct >= 100 ? p.ok : p.sand,
+            icon: ready ? Icons.check_rounded : Icons.lock_outline_rounded,
+            text: msg),
         FilledButton(
           style: _filledStyle(p),
-          onPressed: ready ? () => _res(_store.startNext(_role), 'بدأت مرحلة ${next.name}') : null,
+          onPressed: ready ? () => _resA(_store.startNext(_role), 'بدأت مرحلة ${next.name}') : null,
           child: Text('بدء ${next.name}'),
+        ),
+      ]),
+      _approvalsCard(p, next),
+      if (_store.log.isNotEmpty) _logCard(p),
+    ];
+  }
+
+  List<Widget> _officeOps(_Pal p, _Stage next, Widget stageCard) {
+    final techPill = switch (_store.tech) {
+      _Tech.pending => _Pill(_store.requested ? 'بانتظار المراجعة' : 'بانتظار طلب المقاول', p.sand),
+      _Tech.approved => _Pill('معتمد فنياً', p.ok),
+      _Tech.rejected => _Pill('مرفوض', p.bad),
+    };
+    final ownerMsg = switch (_store.owner) {
+      _Owner.notSent => '',
+      _Owner.pending => 'اعتُمدت فنياً. بقي اعتماد المالك.',
+      _Owner.approved => 'وافق المالك على المرحلة.',
+      _Owner.rejected => 'رفض المالك المرحلة. عدّل التعريف ثم أعد المراجعة.',
+    };
+    final upcoming = [for (var i = _store.cur + 1; i < _store.stages.length; i++) _store.stages[i]];
+    return [
+      stageCard,
+      _Card(p: p, children: [
+        _CardHead(p: p, icon: Icons.description_outlined, title: 'مراجعة الاعتماد الفني', trailing: techPill),
+        if (!_store.requested)
+          Text('تُفعَّل المراجعة بعد أن يطلب المقاول اعتماد هذه المرحلة.', style: TextStyle(fontSize: 13, color: p.muted))
+        else ...[
+          Text('راجع ملفات نطاق المرحلة ثم اعتمدها أو ارفضها مع السبب.', style: TextStyle(fontSize: 13, color: p.muted)),
+          ..._scopeFiles(p),
+        ],
+        if (_store.requested && _store.tech == _Tech.pending)
+          _DecisionBox(
+            p: p,
+            label: 'ملاحظة القرار',
+            hint: 'مطلوبة عند الرفض',
+            approve: 'اعتماد فني',
+            reject: 'رفض مع ملاحظة',
+            onApprove: (n) => _resA(_store.techDecide(_role, true, n), 'تم الاعتماد الفني'),
+            onReject: (n) => _resA(_store.techDecide(_role, false, n), 'سُجّل الرفض'),
+          ),
+        if (_store.tech == _Tech.approved)
+          _Note(
+              tint: _store.owner == _Owner.approved ? p.ok : p.sand,
+              icon: _store.owner == _Owner.approved ? Icons.check_rounded : Icons.schedule_rounded,
+              text: ownerMsg),
+      ]),
+      _Card(p: p, children: [
+        _CardHead(p: p, icon: Icons.account_tree_outlined, title: 'تعريف المراحل القادمة'),
+        Text('عدّل المراحل القادمة أو أضف مراحل جديدة.', style: TextStyle(fontSize: 13, color: p.muted)),
+        for (var i = 0; i < upcoming.length; i++)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(children: [
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(upcoming[i].name, style: const TextStyle(fontWeight: FontWeight.w600, height: 1.4)),
+                  Text('${_ar(upcoming[i].period)} • الوزن ${_ar(upcoming[i].weight)}٪',
+                      style: TextStyle(fontSize: 12.5, color: p.muted, height: 1.4)),
+                ]),
+              ),
+              IconButton(
+                tooltip: 'تعديل',
+                onPressed: _store.active ? () => _editStage(upcoming[i]) : null,
+                icon: Icon(Icons.edit_outlined, size: 20, color: p.brand),
+              ),
+              if (i > 0)
+                IconButton(
+                  tooltip: 'حذف',
+                  onPressed: _store.active ? () => _confirmDelete(upcoming[i]) : null,
+                  icon: Icon(Icons.delete_outline_rounded, size: 20, color: p.bad.fg),
+                ),
+            ]),
+          ),
+        OutlinedButton.icon(
+          onPressed: _store.active ? _addStage : null,
+          icon: const Icon(Icons.add_rounded, size: 18),
+          label: const Text('إضافة مرحلة'),
         ),
       ]),
       _approvalsCard(p, next),
@@ -809,7 +1279,7 @@ class _ProjectShellState extends State<ProjectShell> {
       if (_role == AmRole.contractor)
         _Card(p: p, children: [
           _CardHead(p: p, icon: Icons.edit_note_rounded, title: 'إرسال تحديث يومي'),
-          Text(_stages[_store.cur].name, style: TextStyle(fontSize: 13, color: p.muted)),
+          Text(_store.curStage?.name ?? '', style: TextStyle(fontSize: 13, color: p.muted)),
           Row(children: [
             Expanded(child: Text('نسبة الإنجاز', style: TextStyle(fontSize: 13, color: p.muted))),
             Text('${_ar(sliderVal.round())}%', style: const TextStyle(fontWeight: FontWeight.w700)),
@@ -841,9 +1311,10 @@ class _ProjectShellState extends State<ProjectShell> {
           Text('الصور هنا تجريبية. الرفع الفعلي يُضاف عند ربط التخزين.', style: TextStyle(fontSize: 12.5, color: p.muted)),
           FilledButton.icon(
             style: _filledStyle(p),
-            onPressed: () {
-              final err = _store.submitUpdate(
-                  _role, _stages[_store.cur].name, sliderVal.round(), _updNotes.text, _updPhotos);
+            onPressed: () async {
+              final err = await _store.submitUpdate(
+                  _role, _store.curStage?.name ?? '', sliderVal.round(), _updNotes.text, _updPhotos);
+              if (!mounted) return;
               if (err == null) {
                 _updNotes.clear();
                 setState(() {
@@ -908,8 +1379,8 @@ class _ProjectShellState extends State<ProjectShell> {
           hint: 'مطلوبة عند الإرجاع للتعديل',
           approve: 'قبول التحديث',
           reject: 'إرجاع للتعديل',
-          onApprove: (n) => _res(_store.reviewUpdate(_role, u, true, n), 'قُبل التحديث'),
-          onReject: (n) => _res(_store.reviewUpdate(_role, u, false, n), 'أُعيد التحديث وأُضيفت ملاحظة'),
+          onApprove: (n) => _resA(_store.reviewUpdate(_role, u.id, true, n), 'قُبل التحديث'),
+          onReject: (n) => _resA(_store.reviewUpdate(_role, u.id, false, n), 'أُعيد التحديث وأُضيفت ملاحظة'),
         ),
     ]);
   }
@@ -962,14 +1433,14 @@ class _ProjectShellState extends State<ProjectShell> {
       _IStatus.closed => _Pill('مغلقة', p.ok),
     };
     return _Card(p: p, children: [
-      _CardHead(p: p, title: 'ملاحظة ${_ar(i.id)}', trailing: pill),
+      _CardHead(p: p, title: 'ملاحظة ${_ar(i.no)}', trailing: pill),
       Text('${i.from} • ${i.time}', style: TextStyle(fontSize: 12.5, color: p.muted)),
       _Quote(p: p, text: i.text),
       for (final e in i.log) _LogItem(p: p, e: e),
       if (i.status == _IStatus.open && _role == AmRole.contractor)
         _ResolveBox(
           p: p,
-          onSubmit: (n) => _res(_store.resolveIssue(_role, i, n), 'أُرسلت المعالجة لمراجعة المكتب'),
+          onSubmit: (n) => _resA(_store.resolveIssue(_role, i.id, n), 'أُرسلت المعالجة لمراجعة المكتب'),
         ),
       if (i.status == _IStatus.open && _role != AmRole.contractor)
         _Note(tint: p.info, icon: Icons.schedule_rounded, text: 'بانتظار معالجة المقاول.'),
@@ -980,8 +1451,8 @@ class _ProjectShellState extends State<ProjectShell> {
           hint: 'مطلوبة عند إعادة الفتح',
           approve: 'إغلاق الملاحظة',
           reject: 'إعادة فتحها',
-          onApprove: (n) => _res(_store.closeIssue(_role, i, true, n), 'أُغلقت الملاحظة'),
-          onReject: (n) => _res(_store.closeIssue(_role, i, false, n), 'أُعيد فتح الملاحظة'),
+          onApprove: (n) => _resA(_store.closeIssue(_role, i.id, true, n), 'أُغلقت الملاحظة'),
+          onReject: (n) => _resA(_store.closeIssue(_role, i.id, false, n), 'أُعيد فتح الملاحظة'),
         ),
       if (i.status == _IStatus.review && _role != AmRole.office)
         _Note(tint: p.info, icon: Icons.schedule_rounded, text: 'تنتظر إغلاق المكتب الهندسي بعد التحقق الفني.'),
@@ -1378,10 +1849,7 @@ class _TopBar extends StatelessWidget {
     if (onBack != null) {
       onBack!();
     } else {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const LoginScreen()),
-        (route) => false,
-      );
+      Navigator.of(context).maybePop();
     }
   }
 
@@ -1401,9 +1869,9 @@ class _TopBar extends StatelessWidget {
           onTap: () => _back(context),
           borderRadius: BorderRadius.circular(8),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(role.label,
+            Text('حسابي',
                 style: TextStyle(fontFamily: _disp, fontSize: 16, fontWeight: FontWeight.w700, height: 1.5, color: p.ink)),
-            Text('${role.who} • تبديل الحساب', style: TextStyle(fontSize: 13, color: p.muted, height: 1.4)),
+            Text('${role.label} • المشاريع', style: TextStyle(fontSize: 13, color: p.muted, height: 1.4)),
           ]),
         ),
       ),
@@ -1428,14 +1896,40 @@ class _TopBar extends StatelessWidget {
 
 class _Crumb extends StatelessWidget {
   final _Pal p;
-  const _Crumb({required this.p});
+  final String name;
+  final String location;
+  final _PStatus status;
+  final bool canEdit;
+  final void Function(_PStatus) onStatus;
+  const _Crumb({
+    required this.p,
+    required this.name,
+    required this.location,
+    required this.status,
+    required this.canEdit,
+    required this.onStatus,
+  });
+
   @override
-  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('مشاريعي / مشروع فيلا البيان', style: TextStyle(fontSize: 12.5, color: p.muted)),
-        Text('فيلا البيان',
-            style: TextStyle(fontFamily: _disp, fontSize: 26, fontWeight: FontWeight.w700, height: 1.4, color: p.ink)),
-        Text('الرياض، حي البيان • رقم المشروع ${_ar(1)}', style: TextStyle(fontSize: 13, color: p.muted)),
-      ]);
+  Widget build(BuildContext context) {
+    const labels = {
+      _PStatus.inProgress: 'قيد التنفيذ',
+      _PStatus.stopped: 'متوقف',
+      _PStatus.completed: 'مكتمل',
+    };
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('مشاريعي / $name', style: TextStyle(fontSize: 12.5, color: p.muted)),
+      Text(name, style: TextStyle(fontFamily: _disp, fontSize: 26, fontWeight: FontWeight.w700, height: 1.4, color: p.ink)),
+      if (location.isNotEmpty) Text(location, style: TextStyle(fontSize: 13, color: p.muted)),
+      if (canEdit) ...[
+        const SizedBox(height: 8),
+        Wrap(spacing: 6, runSpacing: 6, children: [
+          for (final e in labels.entries)
+            ChoiceChip(label: Text(e.value), selected: status == e.key, onSelected: (_) => onStatus(e.key)),
+        ]),
+      ],
+    ]);
+  }
 }
 
 // ---------------------------------------------------------------- الغلاف المرسوم
@@ -1589,15 +2083,15 @@ class _Tabs extends StatelessWidget {
 class _NextStage extends StatelessWidget {
   final _Pal p;
   final _Stage stage;
-  final String desc;
   final int number;
+  final int total;
   final bool approved;
   final VoidCallback? onEdit;
   const _NextStage({
     required this.p,
     required this.stage,
-    required this.desc,
     required this.number,
+    required this.total,
     required this.approved,
     this.onEdit,
   });
@@ -1613,7 +2107,7 @@ class _NextStage extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           Expanded(
-            child: Text('المرحلة ${_ar('$number / ${_stages.length}')}', style: TextStyle(color: soft, fontSize: 13)),
+            child: Text('المرحلة ${_ar('$number / $total')}', style: TextStyle(color: soft, fontSize: 13)),
           ),
           _Pill(approved ? 'معتمدة' : 'بانتظار الاعتماد',
               approved ? const _Tint(Color(0xFFDCEEDF), Color(0xFF1C6A3E)) : const _Tint(_gold, Color(0xFF2B2208))),
@@ -1622,7 +2116,7 @@ class _NextStage extends StatelessWidget {
         Text(stage.name,
             style: const TextStyle(fontFamily: _disp, color: ink, fontSize: 19, fontWeight: FontWeight.w700, height: 1.4)),
         const SizedBox(height: 10),
-        Text(desc, style: TextStyle(color: soft, fontSize: 13)),
+        if (stage.desc.isNotEmpty) Text(stage.desc, style: TextStyle(color: soft, fontSize: 13)),
         const SizedBox(height: 10),
         Wrap(spacing: 24, runSpacing: 8, children: [
           Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1715,6 +2209,71 @@ class _StageRow extends StatelessWidget {
         ),
         if (pill != null) ...[const SizedBox(width: 8), pill],
       ]),
+    );
+  }
+}
+
+
+/// نافذة تعريف المرحلة. حقول الكتابة داخل الـ State لتُتلف بعد إغلاق النافذة تماماً.
+class _StageDialog extends StatefulWidget {
+  final _Stage? stage;
+  final bool isNext;
+  const _StageDialog({required this.stage, required this.isNext});
+
+  @override
+  State<_StageDialog> createState() => _StageDialogState();
+}
+
+class _StageDialogState extends State<_StageDialog> {
+  late final TextEditingController _name = TextEditingController(text: widget.stage?.name ?? '');
+  late final TextEditingController _period = TextEditingController(text: widget.stage?.period ?? '');
+  late final TextEditingController _weight = TextEditingController(text: '${widget.stage?.weight ?? 10}');
+  late final TextEditingController _desc = TextEditingController(text: widget.stage?.desc ?? '');
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _period.dispose();
+    _weight.dispose();
+    _desc.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Text(widget.stage == null ? 'إضافة مرحلة' : 'تعديل تعريف المرحلة'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            TextField(controller: _name, decoration: const InputDecoration(labelText: 'اسم المرحلة')),
+            TextField(controller: _period, decoration: const InputDecoration(labelText: 'المدة المخططة')),
+            TextField(
+              controller: _weight,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'الوزن من المشروع (١ إلى ١٠٠)'),
+            ),
+            TextField(controller: _desc, minLines: 2, maxLines: 5, decoration: const InputDecoration(labelText: 'الوصف')),
+            if (widget.isNext) ...[
+              const SizedBox(height: 8),
+              const Text('الحفظ يعيد الاعتمادين إلى بداية المراجعة.', style: TextStyle(fontSize: 12.5)),
+            ],
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('إلغاء')),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop((
+              name: _name.text,
+              period: _period.text,
+              weight: int.tryParse(_weight.text.trim()) ?? 0,
+              desc: _desc.text,
+            )),
+            child: const Text('حفظ'),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -1,29 +1,31 @@
-import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
-import 'firebase_options.dart';
-import 'features/auth/presentation/screens/login_screen.dart';
+import 'package:flutter/material.dart';
 
-void main() async {
+import 'auth_gate.dart';
+import 'firebase_options.dart';
+
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
-  runApp(const MyApp());
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  runApp(const AmaratiApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class AmaratiApp extends StatelessWidget {
+  const AmaratiApp({super.key});
 
   @override
   Widget build(BuildContext context) {
+    const seed = Color(0xFF1D5B44);
     return MaterialApp(
       title: 'عمارتي',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1D5B44)),
+      theme: ThemeData(useMaterial3: true, colorScheme: ColorScheme.fromSeed(seedColor: seed)),
+      darkTheme: ThemeData(
         useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark),
       ),
-      home: const LoginScreen(),
+      builder: (context, child) => Directionality(textDirection: TextDirection.rtl, child: child!),
+      home: const AuthGate(),
     );
   }
 }
