@@ -4,15 +4,12 @@ import 'package:flutter/material.dart';
 import 'auth_service.dart';
 import 'office_overview.dart' show AmRole, AmRoleX;
 
-/// حسابات التجربة لزر التعبئة السريعة. تظهر في وضع التطوير فقط (kDebugMode).
-/// اكتب هنا بريد وكلمة مرور كل حساب سجّلته. لا تضع كلمة مرور حقيقية تستخدمها في مكان آخر.
 const _quickAccounts = <(String, String, String)>[
   ('مالك', 'osamamalotaibi@gmail.com', 'Test1234@'),
   ('مقاول', 'osama2003ot@gmail.com', 'Test1234@'),
   ('مكتب', 'osamaaa0911@gmail.com', 'Test1234@'),
 ];
 
-/// دخول وإنشاء حساب. بعد النجاح يتولى AuthGate نقلك لقائمة المشاريع تلقائياً.
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 

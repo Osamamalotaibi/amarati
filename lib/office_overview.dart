@@ -4,11 +4,6 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
-/// واجهة المشروع المشتركة بين المكتب الهندسي والمالك والمقاول.
-/// - البيانات من Firebase: وثيقة المشروع `projects/{id}` ومجموعاتها الفرعية
-///   (stages, updates, issues, log, notifs) وتُحدَّث لحظياً على كل الأجهزة.
-/// - دور المستخدم في المشروع يُقرأ من `projects/{id}.roles`، والصلاحيات تُفرض في قواعد Firestore أيضاً.
-/// الخطان: NotoKufiArabic للعناوين وIBMPlexSansArabic للنص (بدونهما يعمل بخط النظام).
 const _body = 'IBMPlexSansArabic';
 const _disp = 'NotoKufiArabic';
 
@@ -47,7 +42,6 @@ String _now() {
   return _ar('${d.day} ${m[d.month - 1]} ${d.year}، $h:$mm ${d.hour < 12 ? 'ص' : 'م'}');
 }
 
-// ================================================================ النماذج
 
 enum _Tech { pending, approved, rejected }
 

@@ -19,13 +19,11 @@ class ProjectSummary {
       };
 }
 
-/// قائمة المشاريع وإنشاء مشروع جديد (من حساب المكتب الهندسي).
 class ProjectsRepository {
   ProjectsRepository._();
 
   static FirebaseFirestore get _db => FirebaseFirestore.instance;
 
-  /// المشاريع التي المستخدم عضو فيها (عبر الحقل memberIds).
   static Stream<List<ProjectSummary>> mine(String uid) =>
       _db.collection('projects').where('memberIds', arrayContains: uid).snapshots().map((q) {
         final list = <ProjectSummary>[];
